@@ -100,31 +100,69 @@ index 4c07f9b..edf2656 100644
                      else:
                          return None
 diff --git a/src/inspect_scout/_scanner/metrics.py b/src/inspect_scout/_scanner/metrics.py
-index 706310a..008adc9 100644
+index 706310a..2a440f5 100644
 --- a/src/inspect_scout/_scanner/metrics.py
 +++ b/src/inspect_scout/_scanner/metrics.py
-@@ -21,8 +21,10 @@ class MetricsAccumulator:
+@@ -10,6 +10,8 @@ from pydantic import JsonValue
+ from inspect_scout._scanner.scanner import SCANNER_METRICS, Scanner
+ from inspect_scout._util.throttle import throttle
+ 
++_ScoreFields = dict[str, int | float | bool | str | None]
++
+ 
+ class MetricsAccumulator:
+     def __init__(
+@@ -20,12 +22,36 @@ class MetricsAccumulator:
+         self._scanner = scanner
          self._metrics = metrics
          self._scores: list[SampleScore] = []
- 
+-
 -    def add_result(self, value: JsonValue) -> None:
+-        if value is not None:
+-            self._scores.append(
+-                SampleScore(score=Score(value=_numeric_score_value(value)))
+-            )
++        self._numeric_keys: set[str] = set()
++        self._pending_nulls: dict[str, list[_ScoreFields]] = {}
++
 +    def add_result(self, value: JsonValue, value_type: str | None = None) -> None:
-         if value is not None:
-+            if value_type == "resultset":
-+                value = dict(resultset_as_score_value(value))
-             self._scores.append(
-                 SampleScore(score=Score(value=_numeric_score_value(value)))
-             )
-@@ -107,17 +109,41 @@ def as_score_value(value: JsonValue) -> Value:
++        if value is None:
++            return
++        if value_type == "resultset":
++            value = dict(resultset_as_score_value(value))
++        score = Score(value=_numeric_score_value(value))
++        if isinstance(value, dict) and isinstance(score.value, dict):
++            self._restore_unscored_fields(value, score.value)
++        self._scores.append(SampleScore(score=score))
++
++    def _restore_unscored_fields(
++        self, value: dict[str, JsonValue], fields: _ScoreFields
++    ) -> None:
++        # Inspect expands metric globs against the first score. Restore nulls
++        # only once a key has a numeric value, so optional text fields never
++        # become metrics.
++        for key in fields:
++            if key not in self._numeric_keys:
++                self._numeric_keys.add(key)
++                for previous in self._pending_nulls.pop(key, []):
++                    previous[key] = None
++        for key, item in value.items():
++            if item is None:
++                if key in self._numeric_keys:
++                    fields[key] = None
++                else:
++                    self._pending_nulls.setdefault(key, []).append(fields)
+ 
+     def compute_metrics(self) -> dict[str, dict[str, float]]:
+         scores = compute_eval_scores(
+@@ -107,6 +133,27 @@ def as_score_value(value: JsonValue) -> Value:
          raise AssertionError("None should not be passed to as_score_value")
  
  
-+def resultset_as_score_value(
-+    value: JsonValue,
-+) -> dict[str, int | bool | float | str | None]:
++def resultset_as_score_value(value: JsonValue) -> _ScoreFields:
 +    """Project labeled results into a score dictionary, keeping the first label."""
 +    results = cast(list[dict[str, JsonValue]], value)
-+    scores: dict[str, int | bool | float | str | None] = {}
++    scores: _ScoreFields = {}
 +    for result in results:
 +        label = result.get("label")
 +        if label is None:
@@ -145,22 +183,6 @@ index 706310a..008adc9 100644
  def _numeric_score_value(value: JsonValue) -> Value:
      """Convert a JsonValue to a Score Value for metric computation.
  
--    Filters out non-numeric values (strings, None, complex objects) from
--    lists and dicts so that metric functions like mean() and stderr() only
--    see values they can aggregate.
-+    Filters out non-numeric values from lists and dicts. Dictionary keys with
-+    None values are preserved so Score can mark them as unscored.
-     """
-     if isinstance(value, list):
-         return [v for v in value if isinstance(v, int | float | bool)]
-     elif isinstance(value, dict):
--        return {k: v for k, v in value.items() if isinstance(v, int | float | bool)}
-+        return {
-+            k: v for k, v in value.items() if isinstance(v, int | float | bool | None)
-+        }
-     elif isinstance(value, str | int | float | bool):
-         return value
-     else:
 diff --git a/src/inspect_scout/_scanner/scorer.py b/src/inspect_scout/_scanner/scorer.py
 index c1303e7..a7b8fff 100644
 --- a/src/inspect_scout/_scanner/scorer.py
@@ -305,7 +327,7 @@ index 1977fef..7796b7d 100644
 +    assert metrics["deception"] == {"mean": 0.5}
 +    assert metrics["misconfiguration"] == {"mean": 0.5}
 diff --git a/tests/scanner/test_metrics.py b/tests/scanner/test_metrics.py
-index 4231a73..9d93033 100644
+index 4231a73..bf6cb61 100644
 --- a/tests/scanner/test_metrics.py
 +++ b/tests/scanner/test_metrics.py
 @@ -19,6 +19,7 @@ from inspect_scout._scanner.scanner import SCANNER_METRICS
@@ -316,35 +338,7 @@ index 4231a73..9d93033 100644
  
  # Test data location
  LOGS_DIR = Path(__file__).parent.parent.parent / "examples" / "scanner" / "logs"
-@@ -146,8 +147,8 @@ def test_as_score_value_dict_with_nested() -> None:
- # =============================================================================
- 
- 
--def test_numeric_score_value_dict_filters_strings_and_none() -> None:
--    """Dict should filter out strings, None, and nested objects, keeping numerics."""
-+def test_numeric_score_value_dict_filters_strings_and_preserves_none() -> None:
-+    """Dict keeps numeric and unscored values while filtering strings."""
-     result = _numeric_score_value(
-         {
-             "score": 0.8,
-@@ -158,13 +159,13 @@ def test_numeric_score_value_dict_filters_strings_and_none() -> None:
-             "empty": None,
-         }
-     )
--    assert result == {"score": 0.8, "count": 3, "flag": True}
-+    assert result == {"score": 0.8, "count": 3, "flag": True, "empty": None}
- 
- 
- def test_numeric_score_value_dict_all_non_numeric() -> None:
--    """Dict with only non-numeric values should return empty dict."""
-+    """An unscored key remains available for dictionary metrics."""
-     result = _numeric_score_value({"text": "hello", "nothing": None})
--    assert result == {}
-+    assert result == {"nothing": None}
- 
- 
- def test_numeric_score_value_list_filters_non_numeric() -> None:
-@@ -211,6 +212,20 @@ def test_metrics_accumulator_dict_with_non_numeric_values() -> None:
+@@ -211,6 +212,40 @@ def test_metrics_accumulator_dict_with_non_numeric_values() -> None:
      assert metrics["dim2"]["mean"] == 6.0  # (3+9)/2
  
  
@@ -362,10 +356,30 @@ index 4231a73..9d93033 100644
 +    assert accumulator.compute_metrics() == {"a": {"mean": 1.0}, "b": {"mean": 0.0}}
 +
 +
++@pytest.mark.parametrize("missing_first", [True, False])
++def test_wildcard_metrics_ignore_optional_text(missing_first: bool) -> None:
++    accumulator = MetricsAccumulator(scanner="test", metrics=[{"*": [mean()]}])
++    values: list[JsonValue] = [
++        {"score": 1, "count": None, "summary": None},
++        {"score": 0, "count": 2, "summary": "text"},
++    ]
++    if not missing_first:
++        values.reverse()
++    accumulator.add_result(values[0])
++    partial = accumulator.compute_metrics()
++    accumulator.add_result(values[1])
++    metrics = accumulator.compute_metrics()
++
++    assert metrics["score"] == {"mean": 0.5}
++    assert metrics["count"] == {"mean": 2.0}
++    assert "summary" not in metrics
++    assert "summary" not in partial
++
++
  def test_metrics_accumulator_add_result_numeric() -> None:
      """MetricsAccumulator should accumulate numeric results."""
      accumulator = MetricsAccumulator(scanner="test", metrics=[mean()])
-@@ -507,6 +522,40 @@ def test_scan_metrics_values_are_correct() -> None:
+@@ -507,6 +542,40 @@ def test_scan_metrics_values_are_correct() -> None:
          assert metrics["predictable_scanner"]["mean"] == 5.0
  
  

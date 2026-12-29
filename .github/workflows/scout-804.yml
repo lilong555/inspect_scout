@@ -2,7 +2,7 @@ name: Check labeled scanner metrics and retained results across resume
 'on':
   push:
     branches:
-    - validation/scout-804-873ee90-a
+    - validation/scout-804-873ee90-b
 permissions:
   contents: read
 jobs:
@@ -101,7 +101,7 @@ jobs:
 
         git diff --cached --stat
 
-        test "$(git write-tree)" = f04a68e5735a849b06c7a624ec6e4da422519644
+        test "$(git write-tree)" = 560319013d14a2af1f55addad222c2320b6d9eaf
 
         git write-tree
 
