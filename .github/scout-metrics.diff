@@ -1,0 +1,408 @@
+diff --git a/src/inspect_scout/_recorder/buffer.py b/src/inspect_scout/_recorder/buffer.py
+index 6fb6a14..b7f09e1 100644
+--- a/src/inspect_scout/_recorder/buffer.py
++++ b/src/inspect_scout/_recorder/buffer.py
+@@ -410,12 +410,15 @@ class RecorderBuffer:
+ 
+     async def recorded_values(
+         self, transcript_id: str, scanner: str
+-    ) -> list[JsonValue]:
+-        def read() -> list[JsonValue]:
++    ) -> list[tuple[JsonValue, str | None]]:
++        def read() -> list[tuple[JsonValue, str | None]]:
+             path = self._transcript_file(transcript_id, scanner)
+             table = pq.read_table(path.as_posix(), columns=["value", "value_type"])
+             return [
+-                decode_recorded_value(row["value"], row["value_type"])
++                (
++                    decode_recorded_value(row["value"], row["value_type"]),
++                    row["value_type"],
++                )
+                 for row in table.to_pylist()
+             ]
+ 
+diff --git a/src/inspect_scout/_recorder/file.py b/src/inspect_scout/_recorder/file.py
+index f8a5425..0478c62 100644
+--- a/src/inspect_scout/_recorder/file.py
++++ b/src/inspect_scout/_recorder/file.py
+@@ -265,7 +265,7 @@ class FileRecorder(ScanRecorder):
+     @override
+     async def recorded_values(
+         self, scanner: str, transcript_ids: Sequence[str]
+-    ) -> AsyncIterator[JsonValue]:
++    ) -> AsyncIterator[tuple[JsonValue, str | None]]:
+         synced: list[str] = []
+         for transcript_id in transcript_ids:
+             if self._recorded is None or self._scan_buffer.is_buffered(
+@@ -968,7 +968,7 @@ def _synced_batches(
+ 
+ def _synced_values(
+     scan_dir: UPath, scanner: str, transcript_ids: Sequence[str]
+-) -> Generator[list[JsonValue], None, None]:
++) -> Generator[list[tuple[JsonValue, str | None]], None, None]:
+     """Synced values for `transcript_ids`, a batch at a time."""
+     with _open_synced_parquet(scan_dir, scanner) as parquet:
+         if parquet is None:
+@@ -977,7 +977,11 @@ def _synced_values(
+             parquet, ["transcript_id", "value", "value_type"], include=transcript_ids
+         ):
+             yield [
+-                decode_recorded_value(row["value"], row["value_type"]) for row in batch
++                (
++                    decode_recorded_value(row["value"], row["value_type"]),
++                    row["value_type"],
++                )
++                for row in batch
+             ]
+ 
+ 
+diff --git a/src/inspect_scout/_recorder/recorder.py b/src/inspect_scout/_recorder/recorder.py
+index bb5a3dc..6c5c6ce 100644
+--- a/src/inspect_scout/_recorder/recorder.py
++++ b/src/inspect_scout/_recorder/recorder.py
+@@ -308,8 +308,8 @@ class ScanRecorder(abc.ABC):
+     @abc.abstractmethod
+     def recorded_values(
+         self, scanner: str, transcript_ids: Sequence[str]
+-    ) -> AsyncIterator[JsonValue]:
+-        """Values of transcripts that `is_recorded` will skip on resume."""
++    ) -> AsyncIterator[tuple[JsonValue, str | None]]:
++        """Values and type labels of transcripts that `is_recorded` will skip on resume."""
+         ...
+ 
+     @abc.abstractmethod
+diff --git a/src/inspect_scout/_scan.py b/src/inspect_scout/_scan.py
+index 4c07f9b..edf2656 100644
+--- a/src/inspect_scout/_scan.py
++++ b/src/inspect_scout/_scan.py
+@@ -717,8 +717,10 @@ async def _scan_async_inner(
+                             skipped[name].append(transcript_id)
+                     total_scans += 1
+             for name, transcript_ids in skipped.items():
+-                async for value in recorder.recorded_values(name, transcript_ids):
+-                    metrics_accum[name].add_result(value)
++                async for value, value_type in recorder.recorded_values(
++                    name, transcript_ids
++                ):
++                    metrics_accum[name].add_result(value, value_type)
+ 
+             # override total scans if there is a worklist
+             if scan.worklist is not None:
+@@ -885,7 +887,9 @@ async def _scan_async_inner(
+                     if scanner in metrics_accum:
+                         for result in results:
+                             if result.result is not None:
+-                                metrics_accum[scanner].add_result(result.result.value)
++                                metrics_accum[scanner].add_result(
++                                    result.result.value, result.result.type
++                                )
+                         return metrics_accum[scanner].compute_metrics_throttled()
+                     else:
+                         return None
+diff --git a/src/inspect_scout/_scanner/metrics.py b/src/inspect_scout/_scanner/metrics.py
+index 706310a..008adc9 100644
+--- a/src/inspect_scout/_scanner/metrics.py
++++ b/src/inspect_scout/_scanner/metrics.py
+@@ -21,8 +21,10 @@ class MetricsAccumulator:
+         self._metrics = metrics
+         self._scores: list[SampleScore] = []
+ 
+-    def add_result(self, value: JsonValue) -> None:
++    def add_result(self, value: JsonValue, value_type: str | None = None) -> None:
+         if value is not None:
++            if value_type == "resultset":
++                value = dict(resultset_as_score_value(value))
+             self._scores.append(
+                 SampleScore(score=Score(value=_numeric_score_value(value)))
+             )
+@@ -107,17 +109,41 @@ def as_score_value(value: JsonValue) -> Value:
+         raise AssertionError("None should not be passed to as_score_value")
+ 
+ 
++def resultset_as_score_value(
++    value: JsonValue,
++) -> dict[str, int | bool | float | str | None]:
++    """Project labeled results into a score dictionary, keeping the first label."""
++    results = cast(list[dict[str, JsonValue]], value)
++    scores: dict[str, int | bool | float | str | None] = {}
++    for result in results:
++        label = result.get("label")
++        if label is None:
++            raise RuntimeError(
++                "Result sets used as scores must have labels for all items."
++            )
++        key = str(label)
++        if key not in scores:
++            item_value = result.get("value")
++            scores[key] = (
++                to_json_str_safe(item_value)
++                if isinstance(item_value, list | dict)
++                else item_value
++            )
++    return scores
++
++
+ def _numeric_score_value(value: JsonValue) -> Value:
+     """Convert a JsonValue to a Score Value for metric computation.
+ 
+-    Filters out non-numeric values (strings, None, complex objects) from
+-    lists and dicts so that metric functions like mean() and stderr() only
+-    see values they can aggregate.
++    Filters out non-numeric values from lists and dicts. Dictionary keys with
++    None values are preserved so Score can mark them as unscored.
+     """
+     if isinstance(value, list):
+         return [v for v in value if isinstance(v, int | float | bool)]
+     elif isinstance(value, dict):
+-        return {k: v for k, v in value.items() if isinstance(v, int | float | bool)}
++        return {
++            k: v for k, v in value.items() if isinstance(v, int | float | bool | None)
++        }
+     elif isinstance(value, str | int | float | bool):
+         return value
+     else:
+diff --git a/src/inspect_scout/_scanner/scorer.py b/src/inspect_scout/_scanner/scorer.py
+index c1303e7..a7b8fff 100644
+--- a/src/inspect_scout/_scanner/scorer.py
++++ b/src/inspect_scout/_scanner/scorer.py
+@@ -1,7 +1,6 @@
+ from copy import deepcopy
+-from typing import Any, Mapping, Sequence, cast
++from typing import Any, Mapping, Sequence
+ 
+-from inspect_ai._util.json import to_json_str_safe
+ from inspect_ai._util.registry import is_registry_object, registry_unqualified_name
+ from inspect_ai.event import Event, Timeline
+ from inspect_ai.log import transcript as sample_transcript
+@@ -16,9 +15,12 @@ from inspect_ai.scorer import (
+     stderr,
+ )
+ from inspect_ai.solver import TaskState
+-from pydantic import JsonValue
+ 
+-from inspect_scout._scanner.metrics import as_score_value, metrics_for_scanner
++from inspect_scout._scanner.metrics import (
++    as_score_value,
++    metrics_for_scanner,
++    resultset_as_score_value,
++)
+ from inspect_scout._scanner.result import Result, as_resultset
+ from inspect_scout._scanner.scanner import Scanner, ScannerConfig, config_for_scanner
+ from inspect_scout._transcript.eval_log import EVAL_LOG_SOURCE_TYPE
+@@ -102,23 +104,7 @@ def as_scorer(
+ 
+             # if its a resultset, then project as dict
+             if result.type == "resultset":
+-                results_list = cast(list[dict[str, JsonValue]], result.value)
+-                results_dict: dict[str, int | bool | float | str | None] = {}
+-                for result_item in results_list:
+-                    # get and validate label (required for scores)
+-                    label = result_item.get("label", None)
+-                    if label is None:
+-                        raise RuntimeError(
+-                            "Result sets used as scores must have labels for all items."
+-                        )
+-                    # take first label only
+-                    if label not in results_dict:
+-                        # extract and setvalue (must be scalar)
+-                        value = result_item.get("value")
+-                        if isinstance(value, list | dict):
+-                            value = to_json_str_safe(value)
+-                        results_dict[str(label)] = value
+-                return Score(value=results_dict)
++                return Score(value=resultset_as_score_value(result.value))
+             else:
+                 return Score(
+                     value=as_score_value(result.value),
+diff --git a/tests/recorder/test_recorded_values.py b/tests/recorder/test_recorded_values.py
+index 4b715d8..8e0dc81 100644
+--- a/tests/recorder/test_recorded_values.py
++++ b/tests/recorder/test_recorded_values.py
+@@ -41,6 +41,7 @@ def _report(result: Result) -> ResultReport:
+     ("values", "result_type"),
+     [
+         ([0, 1], None),
++        ([[{"label": "answer", "value": 1}]], "resultset"),
+         ([True, False], None),
+         ([float("nan"), 1], None),
+         ([float("inf"), 1], None),
+@@ -82,7 +83,10 @@ async def test_recorded_values(
+     resumed = FileRecorder()
+     await resumed.resume(await recorder.location())
+     assert await resumed.is_recorded("t1", "test")
+-    restored = [value async for value in resumed.recorded_values("test", ["t1"])]
++    rows = [row async for row in resumed.recorded_values("test", ["t1"])]
++    restored = [value for value, _ in rows]
++    if result_type == "resultset":
++        assert all(value_type == "resultset" for _, value_type in rows)
+     for actual, expected in zip(restored, values, strict=True):
+         if isinstance(expected, float) and math.isnan(expected):
+             assert isinstance(actual, float) and math.isnan(actual)
+diff --git a/tests/recorder/test_resume_reconcile.py b/tests/recorder/test_resume_reconcile.py
+index e090810..58c8b1e 100644
+--- a/tests/recorder/test_resume_reconcile.py
++++ b/tests/recorder/test_resume_reconcile.py
+@@ -377,7 +377,7 @@ async def test_resume_reads_only_needed_columns_through_fsspec(
+         assert await resumed.is_recorded("t1", SCANNER)
+         values = [
+             v
+-            async for v in resumed.recorded_values(
++            async for v, _ in resumed.recorded_values(
+                 SCANNER, [f"t{i}" for i in range(rows)]
+             )
+         ]
+diff --git a/tests/scan/test_resume_metrics.py b/tests/scan/test_resume_metrics.py
+index 1977fef..7796b7d 100644
+--- a/tests/scan/test_resume_metrics.py
++++ b/tests/scan/test_resume_metrics.py
+@@ -145,3 +145,48 @@ def test_resume_nonfinite_metrics(
+         marker.touch()
+         resumed = scan_resume(initial.location, display="none")
+     assert resumed.complete and not resumed.errors
++
++
++@scanner(name="resume_dimensions", messages="all", metrics=[{"*": [mean()]}])
++def resume_dimensions(marker: str) -> Scanner[Transcript]:
++    async def run(transcript: Transcript) -> list[Result]:
++        retained = transcript.transcript_id == FIRST_ID
++        if not retained and not Path(marker).exists():
++            raise RuntimeError("Transient scanner failure")
++        return [
++            Result(label="deception", value=int(retained)),
++            Result(label="misconfiguration", value=int(not retained)),
++        ]
++
++    return run
++
++
++@pytest.mark.parametrize("fresh_buffer", [False, True])
++def test_resume_resultset_metrics(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fresh_buffer: bool
++) -> None:
++    monkeypatch.setenv("SCOUT_SCANBUFFER_DIR", str(tmp_path / "buffer"))
++    marker = tmp_path / "recovered"
++    with temp_active_scans_store():
++        initial = scan(
++            scanners=[resume_dimensions(str(marker))],
++            transcripts=transcripts_from(LOGS_DIR),
++            scans=str(tmp_path / "interrupted"),
++            limit=2,
++            max_processes=1,
++            display="none",
++        )
++        assert not initial.complete and len(initial.errors) == 1
++        first = initial.summary.scanners["resume_dimensions"].metrics
++        assert first is not None
++        assert first["deception"] == {"mean": 1.0}
++        assert first["misconfiguration"] == {"mean": 0.0}
++        if fresh_buffer:
++            monkeypatch.setenv("SCOUT_SCANBUFFER_DIR", str(tmp_path / "fresh"))
++        marker.touch()
++        resumed = scan_resume(initial.location, display="none")
++    assert resumed.complete and not resumed.errors
++    metrics = resumed.summary.scanners["resume_dimensions"].metrics
++    assert metrics is not None
++    assert metrics["deception"] == {"mean": 0.5}
++    assert metrics["misconfiguration"] == {"mean": 0.5}
+diff --git a/tests/scanner/test_metrics.py b/tests/scanner/test_metrics.py
+index 4231a73..9d93033 100644
+--- a/tests/scanner/test_metrics.py
++++ b/tests/scanner/test_metrics.py
+@@ -19,6 +19,7 @@ from inspect_scout._scanner.scanner import SCANNER_METRICS
+ from inspect_scout._transcript.factory import transcripts_from
+ from inspect_scout._transcript.types import Transcript
+ from inspect_scout._util.throttle import throttle
++from pydantic import JsonValue
+ 
+ # Test data location
+ LOGS_DIR = Path(__file__).parent.parent.parent / "examples" / "scanner" / "logs"
+@@ -146,8 +147,8 @@ def test_as_score_value_dict_with_nested() -> None:
+ # =============================================================================
+ 
+ 
+-def test_numeric_score_value_dict_filters_strings_and_none() -> None:
+-    """Dict should filter out strings, None, and nested objects, keeping numerics."""
++def test_numeric_score_value_dict_filters_strings_and_preserves_none() -> None:
++    """Dict keeps numeric and unscored values while filtering strings."""
+     result = _numeric_score_value(
+         {
+             "score": 0.8,
+@@ -158,13 +159,13 @@ def test_numeric_score_value_dict_filters_strings_and_none() -> None:
+             "empty": None,
+         }
+     )
+-    assert result == {"score": 0.8, "count": 3, "flag": True}
++    assert result == {"score": 0.8, "count": 3, "flag": True, "empty": None}
+ 
+ 
+ def test_numeric_score_value_dict_all_non_numeric() -> None:
+-    """Dict with only non-numeric values should return empty dict."""
++    """An unscored key remains available for dictionary metrics."""
+     result = _numeric_score_value({"text": "hello", "nothing": None})
+-    assert result == {}
++    assert result == {"nothing": None}
+ 
+ 
+ def test_numeric_score_value_list_filters_non_numeric() -> None:
+@@ -211,6 +212,20 @@ def test_metrics_accumulator_dict_with_non_numeric_values() -> None:
+     assert metrics["dim2"]["mean"] == 6.0  # (3+9)/2
+ 
+ 
++@pytest.mark.parametrize("missing_first", [True, False])
++def test_dict_metrics_preserve_unscored_keys(missing_first: bool) -> None:
++    accumulator = MetricsAccumulator(
++        scanner="test", metrics={"a": [mean()], "b": [mean()]}
++    )
++    values: list[JsonValue] = [{"a": 1, "b": None}, {"a": 1, "b": 0}]
++    if not missing_first:
++        values.reverse()
++    for value in values:
++        accumulator.add_result(value)
++
++    assert accumulator.compute_metrics() == {"a": {"mean": 1.0}, "b": {"mean": 0.0}}
++
++
+ def test_metrics_accumulator_add_result_numeric() -> None:
+     """MetricsAccumulator should accumulate numeric results."""
+     accumulator = MetricsAccumulator(scanner="test", metrics=[mean()])
+@@ -507,6 +522,40 @@ def test_scan_metrics_values_are_correct() -> None:
+         assert metrics["predictable_scanner"]["mean"] == 5.0
+ 
+ 
++@pytest.mark.parametrize("wildcard", [True, False])
++def test_scan_resultset_metrics(tmp_path: Path, wildcard: bool) -> None:
++    metrics = (
++        {"*": [mean()]}
++        if wildcard
++        else {"deception": [mean()], "misconfiguration": [mean()]}
++    )
++
++    @scanner(name="resultset_metrics", messages="all", metrics=[metrics])
++    def resultset_scanner() -> Scanner[Transcript]:
++        async def scan_transcript(transcript: Transcript) -> list[Result]:
++            return [
++                Result(label="deception", value=1),
++                Result(label="misconfiguration", value=0),
++                Result(label="deception", value=9),
++            ]
++
++        return scan_transcript
++
++    status = scan(
++        scanners=[resultset_scanner()],
++        transcripts=transcripts_from(LOGS_DIR),
++        scans=str(tmp_path),
++        limit=2,
++        display="none",
++    )
++
++    assert status.complete
++    computed = status.summary.scanners["resultset_metrics"].metrics
++    assert computed is not None
++    assert computed["deception"] == {"mean": 1.0}
++    assert computed["misconfiguration"] == {"mean": 0.0}
++
++
+ def test_scan_metrics_with_multiple_metrics() -> None:
+     """Test scanner with multiple metrics (mean and stderr)."""
+ 

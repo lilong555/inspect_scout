@@ -1,0 +1,150 @@
+name: Check labeled scanner metrics and retained results across resume
+'on':
+  push:
+    branches:
+    - validation/scout-804-873ee90-a
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.repository == 'lilong555/inspect_scout'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        python:
+        - '3.11'
+        - '3.14'
+    env:
+      TERM: xterm-256color
+      OMP_NUM_THREADS: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        path: checks
+        sparse-checkout: .github
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        repository: meridianlabs-ai/inspect_scout
+        path: scout
+        ref: 873ee90af873fa737c47d73aecf8c029a24cf4a2
+    - uses: astral-sh/setup-uv@v7
+      with:
+        enable-cache: false
+        version: 0.13.7
+    - name: Install locked development dependencies
+      run: 'set -euo pipefail
+
+        cd scout
+
+        test "$(git rev-parse HEAD)" = 873ee90af873fa737c47d73aecf8c029a24cf4a2
+
+        uv sync --locked --extra dev --python "${{ matrix.python }}"
+
+        .venv/bin/python -c ''import sys,inspect_ai; print(sys.version,inspect_ai.__version__)''
+
+        '
+    - name: Observe the original issue and the recovery path separately
+      run: 'set -euo pipefail
+
+        cd scout
+
+        d="$GITHUB_WORKSPACE/checks/.github"
+
+        git apply --index "$d/scout-metrics-tests.diff"
+
+        rc=0
+
+        .venv/bin/python -m pytest -o addopts="" tests/scanner/test_metrics.py -k ''test_scan_resultset_metrics or test_dict_metrics_preserve_unscored_keys''
+        --tb=short -q > "$RUNNER_TEMP/original.log" 2>&1 || rc=$?
+
+        grep -E ''^FAILED|^E +[A-Za-z]+(Error|Exception):|^.*failed, '' "$RUNNER_TEMP/original.log" | tail -14
+
+        test "$rc" = 1 && test "$(grep -c ''^FAILED '' "$RUNNER_TEMP/original.log")" = 4 || exit 1
+
+        git apply --index -R "$d/scout-metrics-tests.diff"
+
+        git apply --index "$d/scout-original.diff"
+
+        git apply --index "$d/scout-resume.diff"
+
+        rc=0
+
+        .venv/bin/python -m pytest -o addopts="" tests/scan/test_resume_metrics.py -k test_resume_resultset_metrics --tb=short
+        -q > "$RUNNER_TEMP/resumed.log" 2>&1 || rc=$?
+
+        grep -E ''^FAILED|^E +AssertionError|^.*failed, '' "$RUNNER_TEMP/resumed.log" | tail -10
+
+        test "$rc" = 1 && test "$(grep -c ''^FAILED '' "$RUNNER_TEMP/resumed.log")" = 2 || exit 1
+
+        git apply --index -R "$d/scout-resume.diff"
+
+        git apply --index -R "$d/scout-original.diff"
+
+        git diff --exit-code HEAD
+
+        '
+      if: matrix.python == '3.11'
+    - name: Check the exact proposed PR tree and score projection
+      run: 'set -euo pipefail
+
+        cd scout
+
+        git apply --index ../checks/.github/scout-metrics.diff
+
+        git diff --cached --check
+
+        git diff --cached --stat
+
+        test "$(git write-tree)" = f04a68e5735a849b06c7a624ec6e4da422519644
+
+        git write-tree
+
+        git diff --exit-code
+
+        .venv/bin/python -m pytest -o addopts="" tests/recorder/test_recorded_values.py tests/recorder/test_resume_reconcile.py
+        tests/scan/test_resume_metrics.py tests/scan/test_resume_fresh_buffer.py tests/scanner/test_as_scorer.py tests/scanner/test_metrics.py
+        -q --tb=short
+
+        '
+    - name: Lint, format, type-check and validate the ledgers
+      run: 'set -euo pipefail
+
+        cd scout
+
+        source .venv/bin/activate
+
+        ruff check
+
+        ruff format --check
+
+        make carveouts suppressions-check
+
+        make mypy
+
+        git diff --exit-code
+
+        '
+    - name: Run the full default suite
+      run: 'set -euo pipefail
+
+        cd scout
+
+        rc=0
+
+        .venv/bin/python -m pytest -q --tb=short > "$RUNNER_TEMP/tests.log" 2>&1 || rc=$?
+
+        grep -E ''^FAILED |^ERROR |^E +(AssertionError|TypeError|RuntimeError|ValueError|FileNotFoundError)|^.*[0-9]+ passed''
+        "$RUNNER_TEMP/tests.log" | grep -Eiv ''password|authorization|secret|bearer|api.key'' | cut -c1-240 | tail -34 ||
+        true
+
+        test "$rc" = 0
+
+        git diff --exit-code
+
+        '
