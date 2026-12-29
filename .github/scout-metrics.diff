@@ -100,19 +100,19 @@ index 4c07f9b..edf2656 100644
                      else:
                          return None
 diff --git a/src/inspect_scout/_scanner/metrics.py b/src/inspect_scout/_scanner/metrics.py
-index 706310a..2a440f5 100644
+index 706310a..bf87413 100644
 --- a/src/inspect_scout/_scanner/metrics.py
 +++ b/src/inspect_scout/_scanner/metrics.py
-@@ -10,6 +10,8 @@ from pydantic import JsonValue
- from inspect_scout._scanner.scanner import SCANNER_METRICS, Scanner
- from inspect_scout._util.throttle import throttle
+@@ -1,7 +1,7 @@
+ import math
+ from typing import Any, Mapping, Sequence, cast
  
-+_ScoreFields = dict[str, int | float | bool | str | None]
-+
- 
- class MetricsAccumulator:
-     def __init__(
-@@ -20,12 +22,36 @@ class MetricsAccumulator:
+-from inspect_ai._eval.task.results import ScorerInfo, compute_eval_scores
++from inspect_ai._eval.task.results import ScorerInfo, compute_eval_scores, split_metrics
+ from inspect_ai._util.json import to_json_str_safe
+ from inspect_ai._util.registry import registry_info
+ from inspect_ai.scorer import Metric, SampleScore, Score, Value
+@@ -20,20 +20,48 @@ class MetricsAccumulator:
          self._scanner = scanner
          self._metrics = metrics
          self._scores: list[SampleScore] = []
@@ -123,7 +123,7 @@ index 706310a..2a440f5 100644
 -                SampleScore(score=Score(value=_numeric_score_value(value)))
 -            )
 +        self._numeric_keys: set[str] = set()
-+        self._pending_nulls: dict[str, list[_ScoreFields]] = {}
++        self._null_fields: dict[int, set[str]] = {}
 +
 +    def add_result(self, value: JsonValue, value_type: str | None = None) -> None:
 +        if value is None:
@@ -132,37 +132,57 @@ index 706310a..2a440f5 100644
 +            value = dict(resultset_as_score_value(value))
 +        score = Score(value=_numeric_score_value(value))
 +        if isinstance(value, dict) and isinstance(score.value, dict):
-+            self._restore_unscored_fields(value, score.value)
++            self._numeric_keys.update(score.value)
++            if nulls := {key for key, item in value.items() if item is None}:
++                self._null_fields[len(self._scores)] = nulls
 +        self._scores.append(SampleScore(score=score))
 +
-+    def _restore_unscored_fields(
-+        self, value: dict[str, JsonValue], fields: _ScoreFields
-+    ) -> None:
-+        # Inspect expands metric globs against the first score. Restore nulls
-+        # only once a key has a numeric value, so optional text fields never
-+        # become metrics.
-+        for key in fields:
-+            if key not in self._numeric_keys:
-+                self._numeric_keys.add(key)
-+                for previous in self._pending_nulls.pop(key, []):
-+                    previous[key] = None
-+        for key, item in value.items():
-+            if item is None:
-+                if key in self._numeric_keys:
-+                    fields[key] = None
-+                else:
-+                    self._pending_nulls.setdefault(key, []).append(fields)
++    def _per_key_scores(self) -> list[SampleScore]:
++        # Inspect expands globs against the first score. An explicit null is
++        # unscored for a numeric field, but must not turn optional text into
++        # a metric. Whole-score metrics keep the original numeric-only dicts.
++        if not self._null_fields:
++            return self._scores
++        scores = self._scores.copy()
++        for index, nulls in self._null_fields.items():
++            if missing := nulls & self._numeric_keys:
++                value = scores[index].score.value
++                assert isinstance(value, dict)
++                fields = {**value, **dict.fromkeys(missing)}
++                scores[index] = SampleScore(score=Score(value=fields))
++        return scores
  
      def compute_metrics(self) -> dict[str, dict[str, float]]:
-         scores = compute_eval_scores(
-@@ -107,6 +133,27 @@ def as_score_value(value: JsonValue) -> Value:
+-        scores = compute_eval_scores(
+-            scores=self._scores,
+-            metrics=self._metrics,
+-            scorer_name=self._scanner,
+-            scorer_info=ScorerInfo(self._scanner, self._metrics),
+-        )
++        info = ScorerInfo(self._scanner, self._metrics)
++        if isinstance(self._metrics, list):
++            whole, per_key = split_metrics(self._metrics)
++            scores = compute_eval_scores(self._scores, [*whole], self._scanner, info)
++        else:
++            scores = []
++            per_key = [self._metrics]
++        if per_key:
++            samples = self._per_key_scores()
++            for group in per_key:
++                scores.extend(compute_eval_scores(samples, group, self._scanner, info))
+ 
+         # scorer -> metrics dict (note typically there will be one
+         # scorer only unless a dict of metrics was spread against
+@@ -107,6 +135,29 @@ def as_score_value(value: JsonValue) -> Value:
          raise AssertionError("None should not be passed to as_score_value")
  
  
-+def resultset_as_score_value(value: JsonValue) -> _ScoreFields:
++def resultset_as_score_value(
++    value: JsonValue,
++) -> dict[str, int | bool | float | str | None]:
 +    """Project labeled results into a score dictionary, keeping the first label."""
 +    results = cast(list[dict[str, JsonValue]], value)
-+    scores: _ScoreFields = {}
++    scores: dict[str, int | bool | float | str | None] = {}
 +    for result in results:
 +        label = result.get("label")
 +        if label is None:
@@ -327,7 +347,7 @@ index 1977fef..7796b7d 100644
 +    assert metrics["deception"] == {"mean": 0.5}
 +    assert metrics["misconfiguration"] == {"mean": 0.5}
 diff --git a/tests/scanner/test_metrics.py b/tests/scanner/test_metrics.py
-index 4231a73..bf6cb61 100644
+index 4231a73..d2268ff 100644
 --- a/tests/scanner/test_metrics.py
 +++ b/tests/scanner/test_metrics.py
 @@ -19,6 +19,7 @@ from inspect_scout._scanner.scanner import SCANNER_METRICS
@@ -338,7 +358,7 @@ index 4231a73..bf6cb61 100644
  
  # Test data location
  LOGS_DIR = Path(__file__).parent.parent.parent / "examples" / "scanner" / "logs"
-@@ -211,6 +212,40 @@ def test_metrics_accumulator_dict_with_non_numeric_values() -> None:
+@@ -211,6 +212,56 @@ def test_metrics_accumulator_dict_with_non_numeric_values() -> None:
      assert metrics["dim2"]["mean"] == 6.0  # (3+9)/2
  
  
@@ -376,10 +396,26 @@ index 4231a73..bf6cb61 100644
 +    assert "summary" not in partial
 +
 +
++def test_whole_score_and_per_key_metrics_handle_nulls_independently() -> None:
++    field_count = mean(
++        to_float=lambda value: float(len(value)) if isinstance(value, dict) else 0.0
++    )
++    accumulator = MetricsAccumulator(
++        scanner="test", metrics=[field_count, {"b": [mean()]}]
++    )
++    accumulator.add_result({"a": 1, "b": None})
++    accumulator.add_result({"a": 1, "b": 2})
++
++    metrics = accumulator.compute_metrics()
++
++    assert metrics["test"] == {"mean": 1.5}
++    assert metrics["b"] == {"mean": 2.0}
++
++
  def test_metrics_accumulator_add_result_numeric() -> None:
      """MetricsAccumulator should accumulate numeric results."""
      accumulator = MetricsAccumulator(scanner="test", metrics=[mean()])
-@@ -507,6 +542,40 @@ def test_scan_metrics_values_are_correct() -> None:
+@@ -507,6 +558,40 @@ def test_scan_metrics_values_are_correct() -> None:
          assert metrics["predictable_scanner"]["mean"] == 5.0
  
  
